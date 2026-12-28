@@ -201,9 +201,6 @@ def main() -> None:
 
             seq_num += 1
 
-
-        # print("Internal:", con.execute("SELECT * FROM internal_trades").fetchall())
-        # print("Exchange:", con.execute("SELECT * FROM exchange_drop_copy").fetchall())
         print("Interal Counts:", con.execute("SELECT COUNT(*) FROM internal_trades"))
         print("External Counts:", con.execute("SELECT COUNT(*) FROM exchange_drop_copy"))
 
