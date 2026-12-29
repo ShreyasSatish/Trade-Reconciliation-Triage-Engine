@@ -1,21 +1,9 @@
 from dataclasses import dataclass
+from break_triage import BreakTriage
+from reconciliation_report import ReconciliationReport
 import duckdb
 
 DB_PATH = "trades/trades.duckdb"
-
-@dataclass
-class ReconciliationReport:
-    duplicates: list[tuple]
-    trade_breaks: list[tuple]
-
-    def summary(self) -> None:
-        print(f"Duplicates found: {len(self.duplicates)}")
-        for row in self.duplicates:
-            print("    [DUPLICATE]", row)
-
-        print(f"\nTrade breaks found: {len(self.trade_breaks)}")
-        for row in self.trade_breaks:
-            print("    [BREAK]", row)
 
 
 class Reconciler:
@@ -70,10 +58,6 @@ class Reconciler:
         return con.execute(query).fetchall()
 
 
-    def _find_orphan_order(self, con: duckdb.DuckDBPyConnection) -> list[tuple]:
-        """"""
-
-
     def run(self) -> ReconciliationReport:
         with duckdb.connect(DB_PATH, read_only=True) as con:
             return ReconciliationReport(
@@ -85,6 +69,9 @@ class Reconciler:
 def main() -> None:
     report = Reconciler().run()
     report.summary()
+
+    triage = BreakTriage()
+    triage.triage_all(report.trade_breaks)
 
 
 if __name__ == "__main__":
