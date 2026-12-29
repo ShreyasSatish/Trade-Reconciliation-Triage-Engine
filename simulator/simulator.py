@@ -184,7 +184,7 @@ def main() -> None:
                 insert_trades(con, internal=internal, exchange=bad_exchange)
 
                 # Log fault
-                logging.info(f"QTY_MISMATCH | exec_id{exchange.exec_id} | {internal.quantity} -> {bad_qty}")
+                logging.info(f"QTY_MISMATCH | exec_id={exchange.exec_id} | {internal.quantity} -> {bad_qty}")
 
             elif roll < (threshold := threshold + PRICE_MISMATCH_RATE):
                 # Price mismatch
@@ -193,7 +193,7 @@ def main() -> None:
                 insert_trades(con, internal=internal, exchange=bad_exchange)
 
                 # Log fault
-                logging.info(f"PRICE_MISMATCH | exec_id{exchange.exec_id} | {internal.price} -> {bad_price}")
+                logging.info(f"PRICE_MISMATCH | exec_id={exchange.exec_id} | {internal.price} -> {bad_price}")
 
             else:
                 # Clean trade
@@ -201,8 +201,8 @@ def main() -> None:
 
             seq_num += 1
 
-        print("Interal Counts:", con.execute("SELECT COUNT(*) FROM internal_trades"))
-        print("External Counts:", con.execute("SELECT COUNT(*) FROM exchange_drop_copy"))
+        print("Interal Counts:", con.execute("SELECT COUNT(*) FROM internal_trades").fetchall())
+        print("External Counts:", con.execute("SELECT COUNT(*) FROM exchange_drop_copy").fetchall())
 
 if __name__ == "__main__":
     main()
