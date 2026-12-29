@@ -1,3 +1,8 @@
+from datetime import datetime, timezone
+from uuid import uuid4
+import duckdb
+import logging
+
 class BreakTriage:
     def __init__(self) -> None:
         self.handlers = {
@@ -8,11 +13,79 @@ class BreakTriage:
             "PRICE_MISMATCH": self.handle_price_mismatch,
         }
 
-    def handle_orphan(self, break_row: tuple) -> None:
-        pass
+        logging.basicConfig(
+            filename="actions.log",
+            filemode="w",
+            level=logging.INFO,
+            format="%(asctime)s | %(levelname)s | %(message)s",
+        )
+
+    def handle_orphan(self, con: duckdb.DuckDBPyConnection, break_row: tuple) -> None:
+        # Dropped by exchange/lost packet
+        exec_id = break_row[0]
+        logging.info(f"[ACTION] Requesting replay for exec_id={exec_id}")
+
+        try:
+            # Fetch original internal trade details
+            row = con.execute(
+                """
+                SELECT order_id, exec_id, symbol, side, quantity, price, event_ts
+                FROM internal_trades
+                WHERE exec_id = ?
+                """,
+                [exec_id],
+            ).fetchone()
+
+            if not row:
+                logging.warning(f"[SKIPPED] Orphan exec_id={exec_id} not found in internal_trades")
+                # TODO: Add some logic to handle when trades are missing in both tables
+                return
+
+            order_id, exec_id, symbol, side, quantity, price, event_ts = row
+
+            # Simulate exchange replay response
+            next_seq = con.execute(
+                "SELECT COALESCE(MAX(seq_num), 0) + 1 FROM exchange_drop_copy"
+            ).fetchone()[0]
+
+            con.execute(
+                """
+                INSERT INTO exchange_drop_copy
+                (event_id, order_id, exec_id, symbol, side, quantity, price, event_ts, seq_num)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [f"RPL-{uuid4().hex[:8]}", order_id, exec_id, symbol, side, quantity, price, event_ts, next_seq]
+            )
+
+            # Record action in `resolution_log`
+            con.execute(
+                """
+                INSERT INTO resolution_log
+                (log_id, exec_id, break_type, action_taken, note, resolved_ts)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    f"RES-{uuid4().hex[:8]}",
+                    exec_id,
+                    "ORPHAN_ORDER",
+                    "EXCHANGE_REPLAY",
+                    "Simulated drop-copy retransmission request",
+                    datetime.now(timezone.utc).replace(tzinfo=None)
+                ],
+            )
+
+            con.execute("COMMIT")
+            logging.info(f"[RESOLVED] Replayed orphan exec_id={exec_id} into exchange_drop_copy (seq_num={next_seq})")
+
+        except duckdb.Error as e:
+            con.execute("ROLLBACK")
+            logging.exception(f"[FAILED] Database error resolving orphan exec_id={exec_id}: {e}")
 
     def handle_phantom(self, break_row: tuple) -> None:
-        pass
+        # Dropped by internal system, add back into internal_trades
+        exec_id = break_row[0]
+        logging.info(f"[ACTION] Adding exchange information into internal_trades table")
+
 
     def handle_symbol_mismatch(self, break_row: tuple) -> None:
         pass
