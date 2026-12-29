@@ -23,6 +23,7 @@ class BreakTriage:
     def handle_orphan(self, con: duckdb.DuckDBPyConnection, break_row: tuple) -> None:
         # Dropped by exchange/lost packet
         exec_id = break_row[0]
+        logging.warning(f"[ALERT] Orphan trade detected for exec_id={exec_id} - moving to action")
         logging.info(f"[ACTION] Requesting replay for exec_id={exec_id}")
 
         try:
@@ -42,6 +43,9 @@ class BreakTriage:
                 return
 
             order_id, exec_id, symbol, side, quantity, price, event_ts = row
+
+            # Add rollback failsafe
+            con.execute("BEGIN TRANSACTION")
 
             # Simulate exchange replay response
             next_seq = con.execute(
@@ -78,13 +82,76 @@ class BreakTriage:
             logging.info(f"[RESOLVED] Replayed orphan exec_id={exec_id} into exchange_drop_copy (seq_num={next_seq})")
 
         except duckdb.Error as e:
+            # Rollback any changes so database is in previous 'whole' state
             con.execute("ROLLBACK")
             logging.exception(f"[FAILED] Database error resolving orphan exec_id={exec_id}: {e}")
 
-    def handle_phantom(self, break_row: tuple) -> None:
-        # Dropped by internal system, add back into internal_trades
+    def handle_phantom(self, con: duckdb.DuckDBPyConnection, break_row: tuple) -> None:
+        # Dropped by internal system, queue in manual_bookings for approval
         exec_id = break_row[0]
-        logging.info(f"[ACTION] Adding exchange information into internal_trades table")
+        logging.warning(f"[ALERT] Phantom fill detected for exec_id={exec_id} - escalating to desk")
+        logging.info(f"[ACTION] Adding trade information to manual_bookings table")
+
+        try:
+            row = con.execute(
+                """
+                SELECT order_id, exec_id, symbol, side, quantity, price, event_ts
+                FROM exchange_drop_copy
+                WHERE exec_id = ?
+                """,
+                [exec_id],
+            ).fetchone()
+
+            if not row:
+                logging.warning(f"[SKIPPED] Phantom exec_id={exec_id} not found in exchange_drop_copy")
+                return
+
+            order_id, exec_id, symbol, side, quantity, price, event_ts = row
+
+            con.execute("BEGIN TRANSACTION")
+            
+            con.execute(
+                """
+                INSERT INTO manual_bookings
+                (booking_id, order_id, exec_id, symbol, side, quantity, price, event_ts, status, reason)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    f"MAN-{uuid4().hex[:8]}",
+                    order_id,
+                    exec_id,
+                    symbol,
+                    side,
+                    quantity,
+                    price,
+                    event_ts,
+                    "PENDING_APPROVAL",
+                    "Phantom fill on exchange drop-copy; awaiting desk sign-off",
+                ],
+            )
+
+            con.execute(
+                """
+                INSERT INTO resolution_log
+                (log_id, exec_id, break_type, action_taken, note, resolved_ts)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    f"RES-{uuid4().hex[:8]}",
+                    exec_id,
+                    "PHANTOM_FILL",
+                    "ESCALATED_PENDING_BOOKING",
+                    "Created PENDING_APPROVAL row in manual_bookings",
+                    datetime.now(timezone.utc).replace(tzinfo=None),
+                ],
+            )
+
+            con.execute("COMMIT")
+            logging.info(f"[ESCALATED] Phantom fill exec_id={exec_id} queued in manual_bookings")
+
+        except duckdb.Error as e:
+            con.execute("ROLLBACK")
+            logging.exception(f"[FAILED] Database error handling phantom exec_id={exec_id}: {e}")
 
 
     def handle_symbol_mismatch(self, break_row: tuple) -> None:

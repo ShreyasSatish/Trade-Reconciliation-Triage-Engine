@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS exchange_drop_copy (
     seq_num INT
 );
 
+-- Table of resolution engine logs
 CREATE TABLE IF NOT EXISTS resolution_log (
     log_id VARCHAR,
     exec_id VARCHAR,
@@ -28,4 +29,18 @@ CREATE TABLE IF NOT EXISTS resolution_log (
     action_token VARCHAR,
     note VARCHAR,
     resolved_ts TIMESTAMP
+);
+
+-- Table of corrections that would 'wait' for manual approval
+CREATE TABLE IF NOT EXISTS manual_bookings (
+    booking_id VARCHAR,
+    order_id VARCHAR,
+    exec_id VARCHAR,
+    symbol VARCHAR,
+    side VARCHAR,
+    quantity INT,
+    price DOUBLE,
+    event_ts TIMESTAMP,
+    status VARCHAR, -- 'PENDING_APPROVAL' or 'APPROVED'
+    reason VARCHAR
 )

@@ -41,6 +41,8 @@ def init_db(con: duckdb.DuckDBPyConnection) -> None:
     con.execute(SCHEMA_PATH.read_text())
     con.execute("DELETE FROM internal_trades")
     con.execute("DELETE FROM exchange_drop_copy")
+    con.execute("DELETE FROM resolution_log")
+    con.execute("DELETE FROM manual_bookings")
 
 
 def create_trades(seq_num: int) -> tuple[InternalTrade, ExchangeDropCopy]:
