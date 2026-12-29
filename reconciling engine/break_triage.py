@@ -153,9 +153,93 @@ class BreakTriage:
             con.execute("ROLLBACK")
             logging.exception(f"[FAILED] Database error handling phantom exec_id={exec_id}: {e}")
 
+    def handle_symbol_mismatch(
+            self,
+            con: duckdb.DuckDBPyConnection,
+            break_row: tuple,
+            ref_prices: dict[str, float],
+            tolerance: float = 0.05, # 5% tolerance around prices
+        ) -> None:
+        exec_id, _, int_symbol, exg_symbol, _, _, int_price, exg_price = break_row
+        trade_price = int_price
 
-    def handle_symbol_mismatch(self, break_row: tuple) -> None:
-        pass
+        logging.warning(f"[ALERT] Symbol mismatch detected for exec_id={exec_id}")
+        logging.info(f"[ACTION] Attempting to rectify symbol mismatch")
+
+        int_ref = ref_prices.get(int_symbol)
+        exg_ref = ref_prices.get(exg_symbol)
+
+        int_valid = int_ref is not None and abs(trade_price - int_ref) / int_ref <= tolerance
+        exg_valid = exg_ref is not None and abs(trade_price - exg_ref) / exg_ref <= tolerance
+
+        if int_valid and not exg_valid:
+            note = f"LIKELY_EXG_ERROR (price {trade_price} matches {int_symbol}~{int_ref}, not {exg_symbol}~{exg_ref})"
+            action = "REQUEST_EXCHANGE_CORRECTION"
+
+        elif exg_valid and not int_valid:
+            note = f"LIKELY_INTERNAL_ERROR (price {trade_price} matches {exg_symbol}~{exg_ref}, not {int_symbol}~{int_ref})"
+            action = "CHECK_INTERNAL_SYMBOL_MAP"
+
+        else:
+            note = f"AMBIGUOUS (cannot separate {int_symbol} vs {exg_symbol} from price {trade_price})"
+            action = "ESCALATE_MANUAL_REVIEW"
+
+        logging.warning(f"[TRIAGE] exec_id={exec_id} | {action} | {note}")
+
+        try:
+            row = con.execute(
+                 """
+                SELECT order_id, exec_id, symbol, side, quantity, price, event_ts
+                FROM exchange_drop_copy
+                WHERE exec_id = ?
+                """,
+                [exec_id],
+            ).fetchone()
+            
+            if not row:
+                logging.warning(f"[SKIPPED] Symbol mismatch exec_id={exec_id} not found in exchange_drop_copy")
+                return
+
+            order_id, exec_id, _, side, quantity, price, event_ts = row
+
+            # Add rollback failsafe
+            con.execute("BEGIN TRANSACTION")
+
+            if action == "REQUEST_EXCHANGE_CORRECTION":
+                next_seq = con.execute(
+                    "SELECT COALESCE(MAX(seq_num), 0) + 1 FROM exchange_drop_copy"
+                ).fetchone()[0]
+                            
+                con.execute(
+                    """
+                    INSERT INTO exchange_drop_copy
+                    (event_id, order_id, exec_id, symbol, side, quantity, price, event_ts, seq_num)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [f"RPL-{uuid4().hex[:8]}", order_id, exec_id, int_symbol, side, quantity, price, event_ts, next_seq]
+                )
+
+            con.execute(
+                """
+                INSERT INTO resolution_log
+                (log_id, exec_id, break_type, action_taken, note, resolved_ts)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    f"RES-{uuid4().hex[:8]}",
+                    exec_id,
+                    "SYMBOL_MISMATCH",
+                    action,
+                    note,
+                    datetime.now(timezone.utc).replace(tzinfo=None),
+                ],
+            )
+
+            con.execute("COMMIT")
+
+        except duckdb.Error as e:
+            con.execute("ROLLBACK")
+            logging.exception(f"Database error resolving symbol mismatch exec_id={exec_id}: {e}")
 
     def handle_qty_mismatch(self, break_row: tuple) -> None:
         pass
