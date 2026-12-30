@@ -26,7 +26,7 @@ CREATE TABLE IF NOT EXISTS resolution_log (
     log_id VARCHAR,
     exec_id VARCHAR,
     break_type VARCHAR,
-    action_token VARCHAR,
+    action_taken VARCHAR,
     note VARCHAR,
     resolved_ts TIMESTAMP
 );
