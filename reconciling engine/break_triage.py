@@ -4,11 +4,30 @@ from collections.abc import Callable
 import duckdb
 import logging
 
+
+def setup_logger() -> logging.Logger:
+    logger = logging.getLogger("break_triage")
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+
+    for handler in logger.handlers[:]:
+        logger.removeHandler(handler)
+        handler.close()
+
+    handler = logging.FileHandler("actions.log", mode="w", encoding="utf-8")
+    handler.setFormatter(
+        logging.Formatter("%(asctime)s | %(levelname)s | %(message)s")
+    )
+    logger.addHandler(handler)
+    return logger
+
+
 class BreakTriage:
     def __init__(
             self,
             ref_prices: dict[str, float],
             tolerance: float = 0.05,
+            db_path: str = "trades/trades.duckdb",
         ) -> None:
         self.handlers = {
             "ORPHAN_ORDER": self.handle_orphan,
@@ -19,13 +38,8 @@ class BreakTriage:
         }
         self.ref_prices = ref_prices
         self.tolerance = tolerance
-
-        logging.basicConfig(
-            filename="actions.log",
-            filemode="w",
-            level=logging.INFO,
-            format="%(asctime)s | %(levelname)s | %(message)s",
-        )
+        self.db_path = db_path
+        self.logger = setup_logger()
 
     def _log_resolution(
         self,
@@ -87,7 +101,7 @@ class BreakTriage:
         except duckdb.Error as e:
             if in_tx:
                 con.execute("ROLLBACK")
-            logging.exception(f"{failure_message}: {e}")
+            self.logger.exception(f"{failure_message}: {e}")
             return False
 
     def _log_resolution_in_transaction(
@@ -113,46 +127,78 @@ class BreakTriage:
     def handle_orphan(self, con: duckdb.DuckDBPyConnection, break_row: tuple) -> None:
         # Dropped by exchange/lost packet
         exec_id = break_row[0]
-        logging.warning(f"[ALERT] Orphan trade detected for exec_id={exec_id} - moving to action")
-        logging.info(f"[ACTION] Requesting replay for exec_id={exec_id}")
+        self.logger.warning(f"[ALERT] Orphan trade detected for exec_id={exec_id} - moving to action")
+        self.logger.info(f"[ACTION] Requesting replay for exec_id={exec_id}")
 
         try:
             # Fetch original internal trade details
             row = self._fetch_trade(con, exec_id, "internal")
 
             if not row:
-                logging.warning(f"[SKIPPED] Orphan exec_id={exec_id} not found in internal_trades")
+                self.logger.warning(f"[SKIPPED] Orphan exec_id={exec_id} not found in internal_trades")
                 # TODO: Add some logic to handle when trades are missing in both tables
                 return
 
             order_id, exec_id, symbol, side, quantity, price, event_ts = row
 
-            resolved = self._log_resolution_in_transaction(
-                con=con,
-                exec_id=exec_id,
-                break_type="ORPHAN_ORDER",
-                action_taken="EXCHANGE_REPLAY",
-                note="Simulated drop-copy retransmission request",
-                failure_message=f"[FAILED] Database error resolving orphan exec_id={exec_id}",
+            def mock_exchange_reply() -> None:
+                # Simulation only: mock the exchange responding to the replay request by inserting
+                # the original internal trade into exchange_drop_copy. This is not real
+                # reconciliation behaviour; it makes an immediate second Reconciler().run()
+                # show zero orphans for this exec_id.
+                next_seq = con.execute(
+                    "SELECT COALESCE(MAX(seq_num), 0) + 1 FROM exchange_drop_copy"
+                ).fetchone()[0]
+
+                con.execute(
+                    """
+                    INSERT INTO exchange_drop_copy
+                    (event_id, order_id, exec_id, symbol, side, quantity, price, event_ts, seq_num)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        f"RPL-{uuid4().hex[:8]}",
+                        order_id,
+                        exec_id,
+                        symbol,
+                        side,
+                        quantity,
+                        price,
+                        event_ts,
+                        next_seq,
+                    ],
+                )
+                self._log_resolution(
+                    con=con,
+                    exec_id=exec_id,
+                    break_type="ORPHAN_ORDER",
+                    action_taken="EXCHANGE_REPLAY",
+                    note="Simulated drop-copy retransmission request",
+                )
+
+            resolved = self._run_transaction(
+                con,
+                mock_exchange_reply,
+                f"[FAILED] Database error resolving orphan exec_id={exec_id}",
             )
 
             if resolved:
-                logging.info(f"[RESOLVED] Replayed orphan exec_id={exec_id} into exchange_drop_copy")
+                self.logger.info(f"[RESOLVED] Mock exchange replay inserted for orphan exec_id={exec_id}")
 
         except duckdb.Error as e:
-            logging.exception(f"[FAILED] Database error resolving orphan exec_id={exec_id}: {e}")
+            self.logger.exception(f"[FAILED] Database error resolving orphan exec_id={exec_id}: {e}")
 
     def handle_phantom(self, con: duckdb.DuckDBPyConnection, break_row: tuple) -> None:
         # Dropped by internal system, queue in manual_bookings for approval
         exec_id = break_row[0]
-        logging.warning(f"[ALERT] Phantom fill detected for exec_id={exec_id} - escalating to desk")
-        logging.info(f"[ACTION] Adding trade information to manual_bookings table")
+        self.logger.warning(f"[ALERT] Phantom fill detected for exec_id={exec_id} - escalating to desk")
+        self.logger.info(f"[ACTION] Adding trade information to manual_bookings table")
 
         try:
             row = self._fetch_trade(con, exec_id, "exchange")
 
             if not row:
-                logging.warning(f"[SKIPPED] Phantom exec_id={exec_id} not found in exchange_drop_copy")
+                self.logger.warning(f"[SKIPPED] Phantom exec_id={exec_id} not found in exchange_drop_copy")
                 return
 
             order_id, exec_id, symbol, side, quantity, price, event_ts = row
@@ -191,21 +237,21 @@ class BreakTriage:
                 f"[FAILED] Database error handling phantom exec_id={exec_id}",
             )
             if resolved:
-                logging.info(f"[ESCALATED] Phantom fill exec_id={exec_id} queued in manual_bookings")
+                self.logger.info(f"[ESCALATED] Phantom fill exec_id={exec_id} queued in manual_bookings")
 
         except duckdb.Error as e:
-            logging.exception(f"[FAILED] Database error handling phantom exec_id={exec_id}: {e}")
+            self.logger.exception(f"[FAILED] Database error handling phantom exec_id={exec_id}: {e}")
 
     def handle_symbol_mismatch(
             self,
             con: duckdb.DuckDBPyConnection,
             break_row: tuple,
         ) -> None:
-        exec_id, _, int_symbol, exg_symbol, _, _, int_price, exg_price = break_row
+        exec_id, _, int_symbol, exg_symbol, _, _, int_price, _ = break_row
         trade_price = int_price
 
-        logging.warning(f"[ALERT] Symbol mismatch detected for exec_id={exec_id}")
-        logging.info(f"[ACTION] Attempting to rectify symbol mismatch")
+        self.logger.warning(f"[ALERT] Symbol mismatch detected for exec_id={exec_id}")
+        self.logger.info(f"[ACTION] Attempting to rectify symbol mismatch")
 
         int_ref = self.ref_prices.get(int_symbol)
         exg_ref = self.ref_prices.get(exg_symbol)
@@ -225,16 +271,14 @@ class BreakTriage:
             note = f"AMBIGUOUS (cannot separate {int_symbol} vs {exg_symbol} from price {trade_price})"
             action = "ESCALATE_MANUAL_REVIEW"
 
-        logging.warning(f"[TRIAGE] exec_id={exec_id} | {action} | {note}")
+        self.logger.warning(f"[TRIAGE] exec_id={exec_id} | {action} | {note}")
 
         try:
             row = self._fetch_trade(con, exec_id, "exchange")
             
             if not row:
-                logging.warning(f"[SKIPPED] Symbol mismatch exec_id={exec_id} not found in exchange_drop_copy")
+                self.logger.warning(f"[SKIPPED] Symbol mismatch exec_id={exec_id} not found in exchange_drop_copy")
                 return
-
-            order_id, exec_id, _, side, quantity, price, event_ts = row
 
             self._log_resolution_in_transaction(
                 con=con,
@@ -246,13 +290,13 @@ class BreakTriage:
             )
 
         except duckdb.Error as e:
-            logging.exception(f"Database error resolving symbol mismatch exec_id={exec_id}: {e}")
+            self.logger.exception(f"Database error resolving symbol mismatch exec_id={exec_id}: {e}")
 
     def handle_qty_mismatch(self, con: duckdb.DuckDBPyConnection, break_row: tuple) -> None:
         exec_id, _, _, _, int_qty, exg_qty, *_ = break_row
         diff = int_qty - exg_qty
         note = f"int_qty={int_qty}, exg_qty={exg_qty} (diff={diff}); check for missing partial fill"
-        logging.warning(f"[ALERT] Quantity mismatch for exec_id={exec_id} | {note}")
+        self.logger.warning(f"[ALERT] Quantity mismatch for exec_id={exec_id} | {note}")
 
         resolved = self._log_resolution_in_transaction(
             con=con,
@@ -264,13 +308,13 @@ class BreakTriage:
         )
 
         if resolved:
-            logging.info(f"[LOGGED] Quantity mismatch escalated for exec_id={exec_id}")
+            self.logger.info(f"[LOGGED] Quantity mismatch escalated for exec_id={exec_id}")
 
     def handle_price_mismatch(self, con: duckdb.DuckDBPyConnection, break_row: tuple) -> None:
         exec_id, _, _, _, _, _, int_price, exg_price = break_row
         diff = round(int_price - exg_price, 4)
         note = f"int_price={int_price}, exg_price={exg_price} (diff={diff}); check rounding or FX conversion"
-        logging.warning(f"[ALERT] Price mismatch for exec_id={exec_id} | {note}")
+        self.logger.warning(f"[ALERT] Price mismatch for exec_id={exec_id} | {note}")
 
         resolved = self._log_resolution_in_transaction(
             con=con,
@@ -282,8 +326,19 @@ class BreakTriage:
         )
 
         if resolved:
-            logging.info(f"[LOGGED] Price mismatch escalated for exec_id={exec_id}")
+            self.logger.info(f"[LOGGED] Price mismatch escalated for exec_id={exec_id}")
         
 
     def triage_all(self, trade_breaks: list[tuple]) -> None:
-        pass
+        if not trade_breaks:
+            self.logger.info("[OK] No trade breaks to triage")
+            return
+
+        with duckdb.connect(self.db_path) as con:
+            for row in trade_breaks:
+                break_type = row[1]
+                handler = self.handlers.get(break_type)
+                if handler:
+                    handler(con, row)
+                else:
+                    self.logger.error(f"[UNHANDLED] Unknown break_type={break_type} | row={row}")
