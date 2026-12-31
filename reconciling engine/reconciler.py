@@ -18,24 +18,93 @@ class Reconciler:
         self.db_path = db_path
 
 
+    def _find_seq_gaps(self, con: duckdb.DuckDBPyConnection) -> list[tuple]:
+        """Detect missing sequence numbers on the exchange drop-copy feed."""
+
+        query = """
+            WITH latest_resolution AS (
+                SELECT exec_id, break_type, action_taken
+                FROM resolution_log
+                WHERE break_type = 'SEQ_GAP'
+                QUALIFY ROW_NUMBER() OVER (
+                    PARTITION BY exec_id, break_type
+                    ORDER BY resolved_ts DESC
+                ) = 1
+            ),
+            ordered_seq AS (
+                SELECT
+                    seq_num,
+                    LAG(seq_num) OVER (ORDER BY seq_num) AS prev_seq
+                FROM exchange_drop_copy
+            ),
+            gaps AS (
+                SELECT
+                    prev_seq + 1 AS missing_from,
+                    seq_num - 1 AS missing_to,
+                    seq_num - prev_seq - 1 AS gap_size
+                FROM ordered_seq
+                WHERE prev_seq IS NOT NULL
+                  AND seq_num - prev_seq > 1
+            )
+            SELECT
+                g.missing_from,
+                g.missing_to,
+                g.gap_size,
+                COALESCE(r.action_taken, 'UNTRIAGED') AS status
+            FROM gaps g
+            LEFT JOIN latest_resolution r
+                ON r.exec_id = 'SEQ-' || g.missing_from || '..' || g.missing_to
+            ORDER BY status, g.missing_from
+        """
+
+        return con.execute(query).fetchall()
+
+
     def _find_duplicates(self, con: duckdb.DuckDBPyConnection) -> list[tuple]:
         """Find any exec_id that appears more than once on an exchange feed"""
 
         query = """
-            SELECT exec_id, COUNT(*) as occurrences
-            FROM exchange_drop_copy
-            GROUP BY exec_id
-            HAVING COUNT(*) > 1
+            WITH latest_resolution AS (
+                SELECT exec_id, break_type, action_taken
+                FROM resolution_log
+                WHERE break_type = 'DUPLICATE'
+                QUALIFY ROW_NUMBER() OVER (
+                    PARTITION BY exec_id, break_type
+                    ORDER BY resolved_ts DESC
+                ) = 1
+            ),
+            dups AS (
+                SELECT exec_id, COUNT(*) AS occurrences
+                FROM exchange_drop_copy
+                GROUP BY exec_id
+                HAVING COUNT(*) > 1
+            )
+            SELECT
+                d.exec_id,
+                d.occurrences,
+                COALESCE(r.action_taken, 'UNTRIAGED') AS status
+            FROM dups d
+            LEFT JOIN latest_resolution r
+                ON r.exec_id = d.exec_id
+            ORDER BY status, d.exec_id
         """
 
         return con.execute(query).fetchall()
 
 
     def _find_trade_breaks(self, con: duckdb.DuckDBPyConnection) -> list[tuple]:
-        """Compare internal_trades and exchange_drop_copy on exec_id"""
+        """Compare effective internal trades against deduplicated exchange drop-copy"""
 
         query = """
-            WITH effective_internal AS (
+            WITH latest_resolution AS (
+                SELECT exec_id, break_type, action_taken
+                FROM resolution_log
+                QUALIFY ROW_NUMBER() OVER (
+                    PARTITION BY exec_id, break_type
+                    ORDER BY resolved_ts DESC
+                ) = 1
+            ),
+            effective_internal AS (
                 SELECT order_id, exec_id, symbol, side, quantity, price, event_ts
                 FROM internal_trades
                 UNION ALL
@@ -72,10 +141,15 @@ class Reconciler:
                 FULL OUTER JOIN dedup_exchange e
                     ON i.exec_id = e.exec_id
             )
-            SELECT *
-            FROM compared
-            WHERE break_type IS NOT NULL
-            ORDER BY break_type, exec_id
+            SELECT
+                c.*,
+                COALESCE(r.action_taken, 'UNTRIAGED') AS status
+            FROM compared c
+            LEFT JOIN latest_resolution r
+                ON r.exec_id = c.exec_id
+               AND r.break_type = c.break_type
+            WHERE c.break_type IS NOT NULL
+            ORDER BY status, c.break_type, c.exec_id
         """
 
         return con.execute(query).fetchall()
@@ -86,6 +160,7 @@ class Reconciler:
             return ReconciliationReport(
                 duplicates=self._find_duplicates(con),
                 trade_breaks=self._find_trade_breaks(con),
+                seq_gaps=self._find_seq_gaps(con),
             )
 
 
@@ -95,7 +170,11 @@ def main() -> None:
     report.summary()
 
     triage = BreakTriage(ref_prices=SYMBOLS, db_path=DB_PATH)
-    triage.triage_all(report.trade_breaks)
+    triage.triage_all(
+        trade_breaks=report.trade_breaks,
+        duplicates=report.duplicates,
+        seq_gaps=report.seq_gaps,
+    )
 
     print("\n===== Post-Triage Verification =====")
     after = reconciler.run()

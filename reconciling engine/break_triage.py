@@ -41,6 +41,54 @@ class BreakTriage:
         self.db_path = db_path
         self.logger = setup_logger()
 
+    def _already_logged(
+        self,
+        con: duckdb.DuckDBPyConnection,
+        exec_id: str,
+        break_type: str,
+    ) -> bool:
+        row = con.execute(
+            """
+            SELECT 1
+            FROM resolution_log
+            WHERE exec_id = ? AND break_type = ?
+            LIMIT 1
+            """,
+            [exec_id, break_type],
+        ).fetchone()
+
+        return row is not None
+
+    def _booking_exists(
+        self,
+        con: duckdb.DuckDBPyConnection,
+        exec_id: str,
+    ) -> bool:
+        row = con.execute(
+            """
+            SELECT 1
+            FROM manual_bookings
+            WHERE exec_id = ?
+            LIMIT 1
+            """,
+            [exec_id],
+        ).fetchone()
+
+        return row is not None
+
+    def _is_already_triaged(
+        self,
+        con: duckdb.DuckDBPyConnection,
+        exec_id: str,
+        break_type: str,
+    ) -> bool:
+        already_triaged = self._already_logged(con, exec_id, break_type) or (
+            break_type == "PHANTOM_FILL" and self._booking_exists(con, exec_id)
+        )
+        if already_triaged:
+            self.logger.info(f"[SKIPPED] Already triaged {break_type} for exec_id={exec_id}")
+        return already_triaged
+
     def _log_resolution(
         self,
         con: duckdb.DuckDBPyConnection,
@@ -124,9 +172,50 @@ class BreakTriage:
 
         return self._run_transaction(con, log_resolution, failure_message)
 
+    def handle_duplicate(self, con: duckdb.DuckDBPyConnection, dup_row: tuple) -> None:
+        exec_id, occurrences = dup_row[0], dup_row[1]
+
+        if self._is_already_triaged(con, exec_id, "DUPLICATE"):
+            return
+
+        note = f"Exchange feed delivered {occurrences} rows for exec_id={exec_id}"
+        self.logger.warning(f"[ALERT] Duplicate execution deteced | {note}")
+
+        self._log_resolution_in_transaction(
+            con=con,
+            exec_id=exec_id,
+            break_type="DUPLICATE",
+            action_taken="ESCALATED_DUPLICATE_EXEC",
+            note=note,
+            failure_message=f"[FAILED] Database error loading duplicate exec_id={exec_id}",
+        )
+
+    def handle_seq_gap(self, con: duckdb.DuckDBPyConnection, gap_row: tuple) -> None:
+        missing_from, missing_to, gap_size = gap_row[:3]
+        gap_key = f"SEQ-{missing_from}..{missing_to}"
+
+        if self._is_already_triaged(con, gap_key, "SEQ_GAP"):
+            return
+
+        note = f"Missing exchange seq_num range {missing_from}..{missing_to} (count={gap_size})"
+        self.logger.warning(f"[ALERT] Sequence gap detected | {note}")
+
+        self._log_resolution_in_transaction(
+            con=con,
+            exec_id=gap_key,
+            break_type="SEQ_GAP",
+            action_taken="EXCHANGE_GAP_ACKNOWLEDGED",
+            note=note,
+            failure_message=f"[FAILED] Database error logging seq gap {gap_key}",
+        )
+
     def handle_orphan(self, con: duckdb.DuckDBPyConnection, break_row: tuple) -> None:
         # Dropped by exchange/lost packet
         exec_id = break_row[0]
+
+        if self._is_already_triaged(con, exec_id, "ORPHAN_ORDER"):
+            return
+
         self.logger.warning(f"[ALERT] Orphan trade detected for exec_id={exec_id} - moving to action")
         self.logger.info(f"[ACTION] Requesting replay for exec_id={exec_id}")
 
@@ -191,6 +280,10 @@ class BreakTriage:
     def handle_phantom(self, con: duckdb.DuckDBPyConnection, break_row: tuple) -> None:
         # Dropped by internal system, queue in manual_bookings for approval
         exec_id = break_row[0]
+
+        if self._is_already_triaged(con, exec_id, "PHANTOM_FILL"):
+            return
+
         self.logger.warning(f"[ALERT] Phantom fill detected for exec_id={exec_id} - escalating to desk")
         self.logger.info(f"[ACTION] Adding trade information to manual_bookings table")
 
@@ -247,7 +340,11 @@ class BreakTriage:
             con: duckdb.DuckDBPyConnection,
             break_row: tuple,
         ) -> None:
-        exec_id, _, int_symbol, exg_symbol, _, _, int_price, _ = break_row
+        exec_id, _, int_symbol, exg_symbol, _, _, int_price, *_ = break_row
+
+        if self._is_already_triaged(con, exec_id, "SYMBOL_MISMATCH"):
+            return
+
         trade_price = int_price
 
         self.logger.warning(f"[ALERT] Symbol mismatch detected for exec_id={exec_id}")
@@ -294,6 +391,10 @@ class BreakTriage:
 
     def handle_qty_mismatch(self, con: duckdb.DuckDBPyConnection, break_row: tuple) -> None:
         exec_id, _, _, _, int_qty, exg_qty, *_ = break_row
+
+        if self._is_already_triaged(con, exec_id, "QTY_MISMATCH"):
+            return
+
         diff = int_qty - exg_qty
         note = f"int_qty={int_qty}, exg_qty={exg_qty} (diff={diff}); check for missing partial fill"
         self.logger.warning(f"[ALERT] Quantity mismatch for exec_id={exec_id} | {note}")
@@ -311,7 +412,11 @@ class BreakTriage:
             self.logger.info(f"[LOGGED] Quantity mismatch escalated for exec_id={exec_id}")
 
     def handle_price_mismatch(self, con: duckdb.DuckDBPyConnection, break_row: tuple) -> None:
-        exec_id, _, _, _, _, _, int_price, exg_price = break_row
+        exec_id, _, _, _, _, _, int_price, exg_price, *_ = break_row
+
+        if self._is_already_triaged(con, exec_id, "PRICE_MISMATCH"):
+            return
+
         diff = round(int_price - exg_price, 4)
         note = f"int_price={int_price}, exg_price={exg_price} (diff={diff}); check rounding or FX conversion"
         self.logger.warning(f"[ALERT] Price mismatch for exec_id={exec_id} | {note}")
@@ -329,9 +434,17 @@ class BreakTriage:
             self.logger.info(f"[LOGGED] Price mismatch escalated for exec_id={exec_id}")
         
 
-    def triage_all(self, trade_breaks: list[tuple]) -> None:
-        if not trade_breaks:
-            self.logger.info("[OK] No trade breaks to triage")
+    def triage_all(
+            self,
+            trade_breaks: list[tuple],
+            duplicates: list[tuple] | None = None,
+            seq_gaps: list[tuple] | None = None,
+        ) -> None:
+        duplicates = duplicates or []
+        seq_gaps = seq_gaps or []
+
+        if not trade_breaks and not duplicates and not seq_gaps:
+            self.logger.info("[OK] No breaks, duplications, or sequence gaps to triage")
             return
 
         with duckdb.connect(self.db_path) as con:
@@ -342,3 +455,9 @@ class BreakTriage:
                     handler(con, row)
                 else:
                     self.logger.error(f"[UNHANDLED] Unknown break_type={break_type} | row={row}")
+
+            for dup_row in duplicates:
+                self.handle_duplicate(con, dup_row)
+
+            for gap_row in seq_gaps:
+                self.handle_seq_gap(con, gap_row)
