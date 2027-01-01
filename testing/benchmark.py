@@ -11,8 +11,8 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "simulator"))
 sys.path.insert(0, str(ROOT / "reconciling engine"))
 
-from reconciler import Reconciler
-from simulator import init_db, generate_batch
+from reconciling_engine.reconciler import Reconciler
+from simulator.simulator import init_db, generate_batch
 from constants import DB_PATH
 
 
