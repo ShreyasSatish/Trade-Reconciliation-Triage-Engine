@@ -1,16 +1,13 @@
 from dataclasses import dataclass
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from constants import DB_PATH, SYMBOLS
 from break_triage import BreakTriage
 from reconciliation_report import ReconciliationReport
 import duckdb
-
-DB_PATH = "trades/trades.duckdb"
-SYMBOLS = {
-    "AAPL": 225.0,
-    "MSFT": 420.0,
-    "NVDA": 125.0,
-    "TSLA": 250.0,
-    "AMZN": 200.0,
-}
 
 
 class Reconciler:

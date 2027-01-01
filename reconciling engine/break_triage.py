@@ -1,8 +1,14 @@
 from datetime import datetime, timezone
-from uuid import uuid4
+from hashlib import sha256
 from collections.abc import Callable
+from pathlib import Path
+import sys
 import duckdb
 import logging
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from constants import DB_PATH
 
 
 def setup_logger() -> logging.Logger:
@@ -14,7 +20,7 @@ def setup_logger() -> logging.Logger:
         logger.removeHandler(handler)
         handler.close()
 
-    handler = logging.FileHandler("actions.log", mode="w", encoding="utf-8")
+    handler = logging.FileHandler("actions.log", mode="a", encoding="utf-8")
     handler.setFormatter(
         logging.Formatter("%(asctime)s | %(levelname)s | %(message)s")
     )
@@ -27,7 +33,7 @@ class BreakTriage:
             self,
             ref_prices: dict[str, float],
             tolerance: float = 0.05,
-            db_path: str = "trades/trades.duckdb",
+            db_path: str = DB_PATH,
         ) -> None:
         self.handlers = {
             "ORPHAN_ORDER": self.handle_orphan,
@@ -40,6 +46,11 @@ class BreakTriage:
         self.tolerance = tolerance
         self.db_path = db_path
         self.logger = setup_logger()
+
+    @staticmethod
+    def _make_id(prefix: str, *parts: str) -> str:
+        raw = ":".join(parts).encode("utf-8")
+        return f"{prefix}-{sha256(raw).hexdigest()[:12]}"
 
     def _already_logged(
         self,
@@ -102,9 +113,10 @@ class BreakTriage:
             INSERT INTO resolution_log
             (log_id, exec_id, break_type, action_taken, note, resolved_ts)
             VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT (exec_id, break_type) DO NOTHING
             """,
             [
-                f"RES-{uuid4().hex[:8]}",
+                self._make_id("RES", exec_id, break_type),
                 exec_id,
                 break_type,
                 action_taken,
@@ -179,7 +191,7 @@ class BreakTriage:
             return
 
         note = f"Exchange feed delivered {occurrences} rows for exec_id={exec_id}"
-        self.logger.warning(f"[ALERT] Duplicate execution deteced | {note}")
+        self.logger.warning(f"[ALERT] Duplicate execution detected | {note}")
 
         self._log_resolution_in_transaction(
             con=con,
@@ -187,7 +199,7 @@ class BreakTriage:
             break_type="DUPLICATE",
             action_taken="ESCALATED_DUPLICATE_EXEC",
             note=note,
-            failure_message=f"[FAILED] Database error loading duplicate exec_id={exec_id}",
+            failure_message=f"[FAILED] Database error logging duplicate exec_id={exec_id}",
         )
 
     def handle_seq_gap(self, con: duckdb.DuckDBPyConnection, gap_row: tuple) -> None:
@@ -235,6 +247,17 @@ class BreakTriage:
                 # the original internal trade into exchange_drop_copy. This is not real
                 # reconciliation behaviour; it makes an immediate second Reconciler().run()
                 # show zero orphans for this exec_id.
+                
+                # Check that we haven't already inserted into the exchange
+                # as someone could clear the action logs and we then insert a duplicate
+                exists_on_exg = con.execute(
+                    "SELECT 1 FROM exchange_drop_copy WHERE exec_id = ? LIMIT 1",
+                    [exec_id]
+                ).fetchone()
+                if exists_on_exg:
+                    self.logger.info(f"[SKIPPED] exec_id={exec_id} already present on exchange_drop_copy")
+                    return
+
                 next_seq = con.execute(
                     "SELECT COALESCE(MAX(seq_num), 0) + 1 FROM exchange_drop_copy"
                 ).fetchone()[0]
@@ -246,7 +269,7 @@ class BreakTriage:
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     [
-                        f"RPL-{uuid4().hex[:8]}",
+                        self._make_id("RPL", exec_id),
                         order_id,
                         exec_id,
                         symbol,
@@ -302,9 +325,10 @@ class BreakTriage:
                     INSERT INTO manual_bookings
                     (booking_id, order_id, exec_id, symbol, side, quantity, price, event_ts, status, reason)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (exec_id, break_type) DO NOTHING
                     """,
                     [
-                        f"MAN-{uuid4().hex[:8]}",
+                        self._make_id("MAN", exec_id),
                         order_id,
                         exec_id,
                         symbol,
@@ -444,7 +468,7 @@ class BreakTriage:
         seq_gaps = seq_gaps or []
 
         if not trade_breaks and not duplicates and not seq_gaps:
-            self.logger.info("[OK] No breaks, duplications, or sequence gaps to triage")
+            self.logger.info("[OK] No breaks, duplicates, or sequence gaps to triage")
             return
 
         with duckdb.connect(self.db_path) as con:

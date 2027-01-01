@@ -28,7 +28,8 @@ CREATE TABLE IF NOT EXISTS resolution_log (
     break_type VARCHAR,
     action_taken VARCHAR,
     note VARCHAR,
-    resolved_ts TIMESTAMP
+    resolved_ts TIMESTAMP,
+    UNIQUE(exec_id, break_type)
 );
 
 -- Table of corrections that would 'wait' for manual approval

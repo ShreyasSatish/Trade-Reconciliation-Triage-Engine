@@ -1,10 +1,25 @@
 from datetime import datetime, timezone
 from pathlib import Path
-from uuid import uuid4
+from hashlib import sha256
+import sys
 import duckdb
 import random
 import logging
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from constants import (
+    DB_PATH,
+    DROP_EXCHANGE_RATE,
+    DROP_INTERNAL_RATE,
+    DUPLICATE_RATE,
+    PRICE_MISMATCH_RATE,
+    QTY_MISMATCH_RATE,
+    SCHEMA_PATH,
+    SYMBOLS,
+    SYMBOL_MISMATCH_EXCHANGE_RATE,
+    SYMBOL_MISMATCH_INTERNAL_RATE,
+)
 from models import ExchangeDropCopy, InternalTrade
 
 random.seed(42)
@@ -16,25 +31,9 @@ logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(message)s",
 )
 
-# Set rates for faults occuring
-PRICE_MISMATCH_RATE = 0.07  # Rounding/price discrepancy
-QTY_MISMATCH_RATE = 0.06    # Wrong quantity
-DROP_EXCHANGE_RATE = 0.05   # Orphaned order
-SYMBOL_MISMATCH_EXCHANGE_RATE = 0.04 # Wrong ticker symbol in exchange
-DROP_INTERNAL_RATE = 0.03   # Phantom fill
-DUPLICATE_RATE = 0.02       # Duplicate execution
-SYMBOL_MISMATCH_INTERNAL_RATE = 0.01 # Wrong ticker symbol internally
-
-
-DB_PATH = "trades/trades.duckdb"
-SCHEMA_PATH = Path("schema/trade_schema.sql")
-SYMBOLS = {
-    "AAPL": 225.0,
-    "MSFT": 420.0,
-    "NVDA": 125.0,
-    "TSLA": 250.0,
-    "AMZN": 200.0,
-}
+def make_id(prefix: str, *parts: str) -> str:
+    raw = ":".join(parts).encode("utf-8")
+    return f"{prefix}-{sha256(raw).hexdigest()[:12]}"
 
 
 def init_db(con: duckdb.DuckDBPyConnection) -> None:
@@ -46,8 +45,8 @@ def init_db(con: duckdb.DuckDBPyConnection) -> None:
 
 
 def create_trades(seq_num: int) -> tuple[InternalTrade, ExchangeDropCopy]:
-    order_id = f"ORD-{uuid4().hex[:8]}"
-    exec_id = f"EXEC-{uuid4().hex[:8]}"
+    order_id = make_id("ORD", str(seq_num))
+    exec_id = make_id("EXEC", str(seq_num))
     ts = datetime.now(timezone.utc).replace(tzinfo=None)
     symbol = random.choice(list(SYMBOLS.keys()))
     quantity = random.randrange(10, 501, 10)
@@ -64,11 +63,11 @@ def create_trades(seq_num: int) -> tuple[InternalTrade, ExchangeDropCopy]:
     }
 
     internal = InternalTrade(
-        event_id=f"INT-{uuid4().hex[:8]}",
+        event_id=make_id("INT", str(seq_num)),
         **common_fields
     )
     exchange = ExchangeDropCopy(
-        event_id=f"EXG-{uuid4().hex[:8]}",
+        event_id=make_id("EXG", str(seq_num)),
         seq_num=seq_num,
         **common_fields
     )
@@ -147,7 +146,7 @@ def main() -> None:
                 seq_num += 1
                 dup_exchange = exchange.model_copy(
                     update={
-                        "event_id": f"EXG-{uuid4().hex[:8]}",
+                        "event_id": make_id("EXG", str(seq_num), "duplicate"),
                         "seq_num": seq_num
                     }
                 )
