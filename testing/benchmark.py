@@ -54,7 +54,7 @@ def run_benchmark(num_trades: int, db_path: str = DB_PATH) -> None:
 
     total_ms = dup_ms + seq_ms + trade_ms + pos_ms
     print(f"  {'TOTAL RECON':<22} {total_ms:>8.2f} ms")
-    print(f"  {'Throughput':<22} {num_trades / (total_ms / 1000):>8,.0f} trades/s")
+    print(f"  {'THROUGHPUT':<22} {num_trades / (total_ms / 1000):>8,.0f} trades/s")
 
     print("\n--- Break Counts by Category ---")
     # Break counts per category (row[1] is break_type)
