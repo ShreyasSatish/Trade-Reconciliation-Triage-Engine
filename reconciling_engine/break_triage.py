@@ -196,7 +196,7 @@ class BreakTriage:
         return self._run_transaction(con, log_resolution, failure_message)
 
     def handle_duplicate(self, con: duckdb.DuckDBPyConnection, dup_row: tuple) -> None:
-        exec_id, occurrences = dup_row[0], dup_row[1]
+        exec_id, occurrences = dup_row["exec_id"], dup_row["occurrences"]
 
         if self._is_already_triaged(con, exec_id, "DUPLICATE"):
             return
@@ -214,7 +214,7 @@ class BreakTriage:
         )
 
     def handle_seq_gap(self, con: duckdb.DuckDBPyConnection, gap_row: tuple) -> None:
-        missing_from, missing_to, gap_size = gap_row[:3]
+        missing_from, missing_to, gap_size = gap_row["missing_from"], gap_row["missing_to"], gap_row["gap_size"]
         gap_key = f"SEQ-{missing_from}..{missing_to}"
 
         if self._is_already_triaged(con, gap_key, "SEQ_GAP"):
@@ -234,7 +234,7 @@ class BreakTriage:
 
     def handle_orphan(self, con: duckdb.DuckDBPyConnection, break_row: tuple) -> None:
         # Dropped by exchange/lost packet
-        exec_id = break_row[0]
+        exec_id = break_row["exec_id"]
 
         if self._is_already_triaged(con, exec_id, "ORPHAN_ORDER"):
             return
@@ -313,7 +313,7 @@ class BreakTriage:
 
     def handle_phantom(self, con: duckdb.DuckDBPyConnection, break_row: tuple) -> None:
         # Dropped by internal system, queue in manual_bookings for approval
-        exec_id = break_row[0]
+        exec_id = break_row["exec_id"]
 
         if self._is_already_triaged(con, exec_id, "PHANTOM_FILL"):
             return
@@ -336,7 +336,7 @@ class BreakTriage:
                     INSERT INTO manual_bookings
                     (booking_id, order_id, exec_id, symbol, side, quantity, price, event_ts, status, reason)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT (exec_id, break_type) DO NOTHING
+                    ON CONFLICT (exec_id, reason) DO NOTHING
                     """,
                     [
                         self._make_id("MAN", exec_id),
@@ -375,7 +375,10 @@ class BreakTriage:
             con: duckdb.DuckDBPyConnection,
             break_row: tuple,
         ) -> None:
-        exec_id, _, int_symbol, exg_symbol, _, _, int_price, *_ = break_row
+        exec_id = break_row["exec_id"]
+        int_symbol = break_row["internal_symbol"]
+        exg_symbol = break_row["exchange_symbol"]
+        int_price = break_row["internal_price"]
 
         if self._is_already_triaged(con, exec_id, "SYMBOL_MISMATCH"):
             return
@@ -425,7 +428,9 @@ class BreakTriage:
             self.logger.exception(f"Database error resolving symbol mismatch exec_id={exec_id}: {e}")
 
     def handle_qty_mismatch(self, con: duckdb.DuckDBPyConnection, break_row: tuple) -> None:
-        exec_id, _, _, _, int_qty, exg_qty, *_ = break_row
+        exec_id = break_row["exec_id"]
+        int_qty = break_row["internal_quantity"]
+        exg_qty = break_row["exchange_quantity"]
 
         if self._is_already_triaged(con, exec_id, "QTY_MISMATCH"):
             return
@@ -447,7 +452,9 @@ class BreakTriage:
             self.logger.info(f"[LOGGED] Quantity mismatch escalated for exec_id={exec_id}")
 
     def handle_price_mismatch(self, con: duckdb.DuckDBPyConnection, break_row: tuple) -> None:
-        exec_id, _, _, _, _, _, int_price, exg_price, *_ = break_row
+        exec_id = break_row["exec_id"]
+        int_price = break_row["internal_price"]
+        exg_price = break_row["exchange_price"]
 
         if self._is_already_triaged(con, exec_id, "PRICE_MISMATCH"):
             return

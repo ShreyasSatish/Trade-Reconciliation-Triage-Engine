@@ -43,5 +43,6 @@ CREATE TABLE IF NOT EXISTS manual_bookings (
     price DOUBLE,
     event_ts TIMESTAMP,
     status VARCHAR, -- 'PENDING_APPROVAL' or 'APPROVED'
-    reason VARCHAR
-)
+    reason VARCHAR,
+    UNIQUE(exec_id, reason)
+);

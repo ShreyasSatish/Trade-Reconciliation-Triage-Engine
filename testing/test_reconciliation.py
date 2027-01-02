@@ -55,11 +55,11 @@ def insert_exchange(
 ) -> None:
     con.execute(
         """
-        INSERT INTO internal_trades
+        INSERT INTO exchange_drop_copy
         (event_id, order_id, exec_id, symbol, side, quantity, price, event_ts, seq_num)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        [event_id, order_id, exec_id, symbol, side, quantity, price, event_ts, seq_num],        
+        [event_id, order_id, exec_id, symbol, side, quantity, price, event_ts, seq_num],
     )
 
 
@@ -94,7 +94,7 @@ def triage(temp_db_path: Path) -> BreakTriage:
 
 def test_clean_trades_produce_no_breaks(mem_con: duckdb.DuckDBPyConnection, reconciler: Reconciler):
     insert_internal(mem_con, "INT-1", "ORD-1", "EXEC-1", "AAPL", "BUY", 100, 150.00)
-    insert_exchange(mem_con, "EXG-1", "ORD-1", "EXEC-1", "AAPL", "BUY", 100, 150.00, 1)
+    insert_exchange(mem_con, "EXG-1", "ORD-1", "EXEC-1", "AAPL", "BUY", 100, 150.00, seq_num=1)
 
     assert reconciler._find_trade_breaks(mem_con).num_rows == 0
     assert reconciler._find_duplicates(mem_con).num_rows == 0
