@@ -12,7 +12,7 @@ sys.path.insert(0, str(ROOT / "simulator"))
 sys.path.insert(0, str(ROOT / "reconciling engine"))
 
 from reconciling_engine.reconciler import Reconciler
-from simulator.simulator import init_db, generate_batch
+from simulator import init_db, generate_batch
 from constants import DB_PATH
 
 
@@ -20,7 +20,7 @@ def timed(label: str, fn):
     start = time.perf_counter()
     result = fn()
     elapsed_ms = (time.perf_counter() - start) * 1000
-    print(f"    {label:<22} {elapsed_ms:>8.2} ms    ({len(result):,} rows)")
+    print(f"    {label:<22} {elapsed_ms:>8.2f} ms    ({len(result):,} rows)")
     return result, elapsed_ms
 
 def run_benchmark(num_trades: int, db_path: str = DB_PATH) -> None:
@@ -29,7 +29,7 @@ def run_benchmark(num_trades: int, db_path: str = DB_PATH) -> None:
     with duckdb.connect(db_path) as con:
         init_db(con)
         t0 = time.perf_counter()
-        generate_batch(con, num_trades)
+        generate_batch(con, num_trades, log_faults=False, fast_mode=True)
         gen_ms = (time.perf_counter() - t0) * 1000
         print(f"    {'Data generation':<22} {gen_ms:>8.2f} ms")
 

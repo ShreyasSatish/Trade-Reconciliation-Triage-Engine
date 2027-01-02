@@ -2,11 +2,14 @@ from dataclasses import dataclass
 from pathlib import Path
 import sys
 
+import pyarrow as pa
+
+from reconciling_engine.break_triage import BreakTriage
+from reconciling_engine.reconciliation_report import ReconciliationReport
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from constants import DB_PATH, SYMBOLS
-from break_triage import BreakTriage
-from reconciliation_report import ReconciliationReport
 import duckdb
 
 
@@ -54,7 +57,7 @@ class Reconciler:
             ORDER BY status, g.missing_from
         """
 
-        return con.execute(query).fetchall()
+        return con.execute(query).fetch_arrow_table()
 
 
     def _find_position_breaks(self, con: duckdb.DuckDBPyConnection) -> list[tuple]:
@@ -109,7 +112,7 @@ class Reconciler:
             ORDER BY ABS(COALESCE(i.net_notional, 0) - COALESCE(e.net_notional, 0)) DESC
         """
 
-        return con.execute(query).fetchall()
+        return con.execute(query).fetch_arrow_table()
 
 
     def _find_duplicates(self, con: duckdb.DuckDBPyConnection) -> list[tuple]:
@@ -141,7 +144,7 @@ class Reconciler:
             ORDER BY status, d.exec_id
         """
 
-        return con.execute(query).fetchall()
+        return con.execute(query).fetch_arrow_table()
 
 
     def _find_trade_breaks(self, con: duckdb.DuckDBPyConnection) -> list[tuple]:
@@ -204,7 +207,7 @@ class Reconciler:
             ORDER BY status, c.break_type, c.exec_id
         """
 
-        return con.execute(query).fetchall()
+        return con.execute(query).fetch_arrow_table()
 
 
     def run(self) -> ReconciliationReport:
