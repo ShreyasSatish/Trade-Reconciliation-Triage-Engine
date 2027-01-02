@@ -2,7 +2,9 @@ import argparse
 import time
 import sys
 from pathlib import Path
-from collections import Counter
+
+import statistics
+import pyarrow.compute as pc
 
 import duckdb
 
@@ -16,12 +18,21 @@ from simulator import init_db, generate_batch
 from constants import DB_PATH
 
 
-def timed(label: str, fn):
-    start = time.perf_counter()
-    result = fn()
-    elapsed_ms = (time.perf_counter() - start) * 1000
-    print(f"    {label:<22} {elapsed_ms:>8.2f} ms    ({len(result):,} rows)")
-    return result, elapsed_ms
+def timed_median(label: str, fn, runs: int = 10):
+    fn() # warm-up, untimed
+    times = []
+    result = None
+    for _ in range(runs):
+        start = time.perf_counter()
+        result = fn()
+        times.append((time.perf_counter() - start) * 1000)
+
+    median_ms = statistics.median(times)
+    print(
+        f"  {label:<22} {median_ms:>8.2f} ms    "
+        f"(min={min(times):.2f}, max={max(times):.2f})  ({len(result):,} rows)"
+    )
+    return result, median_ms
 
 def run_benchmark(num_trades: int, db_path: str = DB_PATH) -> None:
     print(f"\n=== Benchmark: {num_trades:,} simulated trades ===")
@@ -34,25 +45,27 @@ def run_benchmark(num_trades: int, db_path: str = DB_PATH) -> None:
         print(f"    {'Data generation':<22} {gen_ms:>8.2f} ms")
 
     reconciler = Reconciler(db_path=db_path)
-    print("\n=== Reconciliation Latency ===")
+    print(f"\n=== Reconciliation Latency (median of 10 runs, 1 warm-up) ===")
     with duckdb.connect(db_path, read_only=True) as con:
-        total_start = time.perf_counter()
-        duplicates, _ = timed("duplicates", lambda: reconciler._find_duplicates(con))
-        seq_gaps, _ = timed("seq_gaps", lambda: reconciler._find_seq_gaps(con))
-        trade_breaks, _ = timed("trade_breaks", lambda: reconciler._find_trade_breaks(con))
-        position_breaks, _ = timed("position_breaks", lambda: reconciler._find_position_breaks(con))
-        total_ms = (time.perf_counter() - total_start) * 1000
+        duplicates, dup_ms = timed_median("duplicates", lambda: reconciler._find_duplicates(con))
+        seq_gaps, seq_ms = timed_median("seq_gaps", lambda: reconciler._find_seq_gaps(con))
+        trade_breaks, trade_ms = timed_median("trade_breaks", lambda: reconciler._find_trade_breaks(con))
+        position_breaks, pos_ms = timed_median("position_breaks", lambda: reconciler._find_position_breaks(con))
 
+    total_ms = dup_ms + seq_ms + trade_ms + pos_ms
     print(f"  {'TOTAL RECON':<22} {total_ms:>8.2f} ms")
+    print(f"  {'Throughput':<22} {num_trades / (total_ms / 1000):>8,.0f} trades/s")
 
-    # Break counts per category (row[1] is break_type)
-    counts = Counter(row[1] for row in trade_breaks)
     print("\n--- Break Counts by Category ---")
-    for break_type, count in sorted(counts.items()):
-        print(f"  {break_type:<20} {count:>8,}")
-    print(f"  {'DUPLICATE':<20} {len(duplicates):>8,}")
-    print(f"  {'SEQ_GAP':<20} {len(seq_gaps):>8,}")
-    print(f"  {'POSITION_BREAK':<20} {len(position_breaks):>8,}")
+    # Break counts per category (row[1] is break_type)
+    if trade_breaks.num_rows > 0:
+        counts_tbl = pc.value_counts(trade_breaks["break_type"])
+        for item in sorted(counts_tbl.to_pylist(), key=lambda x: x["values"]):
+            print(f"    {item['values']:<20} {item['counts']:>8,}")
+
+    print(f"  {'DUPLICATE':<20} {duplicates.num_rows:>8,}")
+    print(f"  {'SEQ_GAP':<20} {seq_gaps.num_rows:>8,}")
+    print(f"  {'POSITION_BREAK':<20} {position_breaks.num_rows:>8,}")
 
 
 if __name__ == "__main__":

@@ -18,7 +18,7 @@ class Reconciler:
         self.db_path = db_path
 
 
-    def _find_seq_gaps(self, con: duckdb.DuckDBPyConnection) -> list[tuple]:
+    def _find_seq_gaps(self, con: duckdb.DuckDBPyConnection) -> pa.Table:
         """Detect missing sequence numbers on the exchange drop-copy feed."""
 
         query = """
@@ -57,10 +57,10 @@ class Reconciler:
             ORDER BY status, g.missing_from
         """
 
-        return con.execute(query).fetch_arrow_table()
+        return con.sql(query).to_arrow_table()
 
 
-    def _find_position_breaks(self, con: duckdb.DuckDBPyConnection) -> list[tuple]:
+    def _find_position_breaks(self, con: duckdb.DuckDBPyConnection) -> pa.Table:
         """Compare net signed position and notional exposure per symbol."""
 
         query = """
@@ -112,10 +112,10 @@ class Reconciler:
             ORDER BY ABS(COALESCE(i.net_notional, 0) - COALESCE(e.net_notional, 0)) DESC
         """
 
-        return con.execute(query).fetch_arrow_table()
+        return con.sql(query).to_arrow_table()
 
 
-    def _find_duplicates(self, con: duckdb.DuckDBPyConnection) -> list[tuple]:
+    def _find_duplicates(self, con: duckdb.DuckDBPyConnection) -> pa.Table:
         """Find any exec_id that appears more than once on an exchange feed"""
 
         query = """
@@ -144,10 +144,10 @@ class Reconciler:
             ORDER BY status, d.exec_id
         """
 
-        return con.execute(query).fetch_arrow_table()
+        return con.sql(query).to_arrow_table()
 
 
-    def _find_trade_breaks(self, con: duckdb.DuckDBPyConnection) -> list[tuple]:
+    def _find_trade_breaks(self, con: duckdb.DuckDBPyConnection) -> pa.Table:
         """Compare effective internal trades against deduplicated exchange drop-copy"""
 
         query = """
@@ -207,7 +207,7 @@ class Reconciler:
             ORDER BY status, c.break_type, c.exec_id
         """
 
-        return con.execute(query).fetch_arrow_table()
+        return con.sql(query).to_arrow_table()
 
 
     def run(self) -> ReconciliationReport:

@@ -6,6 +6,9 @@ import sys
 import duckdb
 import logging
 
+import pyarrow as pa
+import pyarrow.compute as pc
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from constants import DB_PATH
@@ -51,6 +54,14 @@ class BreakTriage:
     def _make_id(prefix: str, *parts: str) -> str:
         raw = ":".join(parts).encode("utf-8")
         return f"{prefix}-{sha256(raw).hexdigest()[:12]}"
+
+    @staticmethod
+    def _filter_untriaged(table: pa.Table) -> pa.Table:
+        if table.num_rows == 0:
+            return table
+
+        mask = pc.equal(table["status"], "UNTRIAGED")
+        return table.filter(mask)
 
     def _already_logged(
         self,
@@ -464,24 +475,33 @@ class BreakTriage:
             duplicates: list[tuple] | None = None,
             seq_gaps: list[tuple] | None = None,
         ) -> None:
-        duplicates = duplicates or []
-        seq_gaps = seq_gaps or []
+        open_breaks = self._filter_untriaged(trade_breaks)
+        open_dups = self._filter_untriaged(duplicates) if duplicates is not None else None
+        open_gaps = self._filter_untriaged(seq_gaps) if seq_gaps is not None else None
 
-        if not trade_breaks and not duplicates and not seq_gaps:
-            self.logger.info("[OK] No breaks, duplicates, or sequence gaps to triage")
+        total_open = (
+            open_breaks.num_rows
+            + (open_dups.num_rows if open_dups is not None else 0)
+            + (open_gaps.num_rows if open_gaps is not None else 0)
+        )
+
+        if total_open == 0:
+            self.logger.info("[OK] No untraiged breaks, duplicates, or sequence gaps")
             return
 
         with duckdb.connect(self.db_path) as con:
-            for row in trade_breaks:
-                break_type = row[1]
+            for row in open_breaks.to_pylist():
+                break_type = row["break_type"]
                 handler = self.handlers.get(break_type)
                 if handler:
                     handler(con, row)
                 else:
                     self.logger.error(f"[UNHANDLED] Unknown break_type={break_type} | row={row}")
 
-            for dup_row in duplicates:
-                self.handle_duplicate(con, dup_row)
+            if open_dups is not None:
+                for dup_row in open_dups.to_pylist():
+                    self.handle_duplicate(con, dup_row)
 
-            for gap_row in seq_gaps:
-                self.handle_seq_gap(con, gap_row)
+            if open_gaps is not None:
+                for gap_row in open_gaps.to_pylist():
+                    self.handle_seq_gap(con, gap_row)

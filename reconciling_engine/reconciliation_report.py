@@ -1,29 +1,48 @@
 from dataclasses import dataclass, field
+import pyarrow as pa
+import pyarrow.compute as pc
+
+
+def _empty_table() -> pa.Table:
+    return pa.Table({})
+
 
 @dataclass
 class ReconciliationReport:
-    duplicates: list[tuple] = field(default_factory=list)
-    trade_breaks: list[tuple] = field(default_factory=list)
-    seq_gaps: list[tuple] = field(default_factory=list)
-    position_breaks: list[tuple] = field(default_factory=list)
+    duplicates: list[tuple] = field(default_factory=_empty_table)
+    trade_breaks: list[tuple] = field(default_factory=_empty_table)
+    seq_gaps: list[tuple] = field(default_factory=_empty_table)
+    position_breaks: list[tuple] = field(default_factory=_empty_table)
 
 
-    def summary(self) -> None:
-        print(f"Duplicates found: {len(self.duplicates)}")
-        for dup in self.duplicates:
-            print(f"    [DUPLICATE] {dup}")
-
-        print(f"\nSequence gaps found: {len(self.seq_gaps)}")
-        for missing_from, missing_to, gap_size, status in self.seq_gaps:
-            print(f"   [SEQ_GAP] missing {missing_from}..{missing_to} (count={gap_size} | {status})")
-
-        print(f"\nTrade breaks found: {len(self.trade_breaks)}")
-        for brk in self.trade_breaks:
-            print(f"    [BREAK] {brk}")
-
-        print(f"\nPosition breaks found: {len(self.position_breaks)}")
-        for sym, i_qty, e_qty, q_diff, i_not, e_not, n_diff in self.position_breaks:
+    def summary(self, max_rows: int = 20) -> None:
+        print(f"Sequence gaps found: {self.seq_gaps.num_rows:,}")
+        for row in self.seq_gaps.slice(0, max_rows).to_pylist():
             print(
-                f"  [POS_BREAK] {sym} | qty: int={i_qty}, exg={e_qty} (diff={q_diff:+d}) "
-                f"| notional: int=${i_not:,.2f}, exg=${e_not:,.2f} (diff=${n_diff:+,.2f})"
+                f"  [SEQ_GAP] missing {row['missing_from']}..{row['missing_to']} "
+                f"(count={row['gap_size']}) | {row['status']}"
+            )
+
+        print(f"\nDuplicates found: {self.duplicates.num_rows:,}")
+        for row in self.duplicates.slice(0, max_rows).to_pylist():
+            print(f"    [DUPLICATE] {row['exec_id']} (x{row['occurrences']}) | {row['status']}")
+
+        print(f"\nTrade breaks found: {self.trade_breaks.num_rows:,}")
+        if self.trade_breaks.num_rows > 0:
+            counts = pc.value_counts(self.trade_breaks["break_type"]).to_pylist()
+            for item in counts:
+                print(f"    {item['values']:<18} {item['counts']:,}")
+
+            print("  Sample:")
+            for row in self.trade_breaks.slice(0, max_rows).to_pylist():
+                print(
+                    f"    [BREAK] {row['exec_id']} | {row['break_type']} | {row['status']}"
+                )
+
+        print(f"\nPosition breaks found: {self.position_breaks.num_rows:,}")
+        for row in self.position_breaks.to_pylist():
+            print(
+                f"    [POS_BREAK] {row['symbol']} "
+                f"| qty: int={row['internal_qty']}, exg={row['exchange_qty']} (diff={row['qty_diff']:+d}) "
+                f"| notional: diff=${row['notional_diff']:+,.2f}"
             )
